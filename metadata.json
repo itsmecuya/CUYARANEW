@@ -1,0 +1,6 @@
+{
+  "name": "CUYARA Bot Manager",
+  "description": "Remote management client and native Android Kotlin/Jetpack Compose blueprint for CUYARA WhatsApp Automation Bot by SURYA ALFARIZKY (@ITSME.CUYA).",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

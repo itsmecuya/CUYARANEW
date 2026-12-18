@@ -1,0 +1,984 @@
+diff --git a/index.js b/index.js
+index 918f3fc..ec9dc96 100644
+--- a/index.js
++++ b/index.js
+@@ -9,13 +9,24 @@
+ import path from "path";
+ import fs from "fs";
+ import config from "./config.js";
+-import { startConnection } from "./src/connection.js";
++import {
++  startConnection,
++  stopWatchdog,
++  shutdownConnection,
++  disposeConnectionCaches,
++} from "./src/connection.js";
++import {
++  BoundedHandlerRunner,
++  GracefulShutdownCoordinator,
++} from "./src/lib/security/runtime-guards.js";
++import { getActiveAuthStore } from "./src/lib/system/auth-store.js";
+ import {
+   messageHandler,
+   groupHandler,
+   messageUpdateHandler,
+   groupSettingsHandler,
+   handleAntiRemoveFromUpsert,
++  disposeMessageIdempotency,
+ } from "./src/handler.js";
+ import { loadPlugins, pluginStore } from "./src/lib/core/plugins.js";
+ import { initDatabase, getDatabase } from "./src/lib/data/database.js";
+@@ -24,15 +35,16 @@ import {
+   loadScheduledMessages,
+   startGroupScheduleChecker,
+   startSewaChecker,
++  stopAllSchedulers,
+ } from "./src/lib/system/scheduler.js";
+ import { handleAntiTagSW } from "./src/lib/features/group-protection.js";
+-import { initNotifScheduler } from "./src/lib/system/notif-scheduler.js";
+-import { initAutoJpmScheduler } from "./src/lib/system/auto-jpm.js";
+-import { startMemoryMonitor } from "./src/lib/system/memory-monitor.js";
+-import { startTempCleaner } from "./src/lib/system/temp-cleaner.js";
+-import { startSessionCleaner } from "./src/lib/system/session-cleaner.js";
+-import { startDatabaseCacheCleaner } from "./src/lib/system/cache-cleaner.js";
+-import { startDailyPruner } from "./src/lib/system/data-pruner.js";
++import { initNotifScheduler, stopNotifScheduler } from "./src/lib/system/notif-scheduler.js";
++import { initAutoJpmScheduler, stopAutoJpmScheduler } from "./src/lib/system/auto-jpm.js";
++import { startMemoryMonitor, stopMemoryMonitor } from "./src/lib/system/memory-monitor.js";
++import { startTempCleaner, stopTempCleaner } from "./src/lib/system/temp-cleaner.js";
++import { startSessionCleaner, stopSessionCleaner } from "./src/lib/system/session-cleaner.js";
++import { startDatabaseCacheCleaner, stopDatabaseCacheCleaner } from "./src/lib/system/cache-cleaner.js";
++import { startDailyPruner, stopDailyPruner } from "./src/lib/system/data-pruner.js";
+ import { preloadThumbs } from "./src/lib/core/media.js";
+ import {
+   logger,
+@@ -227,26 +239,61 @@ function setupAntiCrash() {
+     logger.warn("system", `${warning.name}: ${warning.message}`);
+   });
+ 
+-  process.on("SIGINT", async () => {
++  // Graceful shutdown policy:
++  // 1) Reject new work and drain active handlers within grace window.
++  // 2) Non-cooperative JS handlers cannot be forcibly killed; unfinished count is logged honestly.
++  // 3) Stop watchdog/schedulers/monitors, dispose dedup timers, close socket without reconnect.
++  // 4) Flush auth-store once and close database once (stopping flushTimer and awaiting in-flight writes).
++  const shutdownCoordinator = new GracefulShutdownCoordinator([
++    {
++      name: "stop_intake_and_drain",
++      fn: async () => {
++        const result = await global.__cuyaraHandlerRunner?.drain(5000);
++        if (result && result.droppedQueued > 0) {
++          logger.warn("system", `Dropped ${result.droppedQueued} queued message(s) during shutdown`);
++        }
++        if (result && !result.drained && result.remainingActive > 0) {
++          logger.warn(
++            "system",
++            `Shutdown drain timeout: ${result.remainingActive} active handler(s) still unfinished (non-cooperative work was NOT forcibly cancelled)`,
++          );
++        }
++      },
++    },
++    { name: "stop_watchdog", fn: () => { stopWatchdog(); } },
++    { name: "stop_schedulers", fn: () => { stopAllSchedulers(); stopNotifScheduler(); stopAutoJpmScheduler(); } },
++    { name: "stop_monitors_and_cleaners", fn: () => { stopMemoryMonitor(); stopTempCleaner(); stopSessionCleaner(); stopDatabaseCacheCleaner(); stopDailyPruner(); } },
++    { name: "dispose_dedup_caches", fn: () => { disposeConnectionCaches(); disposeMessageIdempotency(); } },
++    { name: "close_whatsapp_socket", fn: async () => { await shutdownConnection({ flushAuth: false }); } },
++    { name: "flush_auth_store", fn: async () => { const store = getActiveAuthStore(); if (store?.flush) await store.flush(); } },
++    {
++      name: "close_database",
++      fn: async () => {
++        const db = getDatabase();
++        if (db?.stop) {
++          await db.stop();
++        } else if (db?.save) {
++          await db.save();
++        }
++      },
++    },
++  ]);
++
++  const handleShutdownSignal = async (signal) => {
++    if (shutdownCoordinator.isShuttingDown) return;
+     console.log("");
+-    logger.system("system", "Received STOP signal (SIGINT)");
+-    logger.info("database", "Saving data to local storage...");
+-    try {
+-      const db = getDatabase();
+-      db.save();
+-      logger.success("database", "All data successfully saved");
+-    } catch (error) {
+-      logger.warn("database", `save failed: ${error.message}`);
++    logger.system("system", `Received ${signal}, starting graceful shutdown...`);
++    const summary = await shutdownCoordinator.run(signal);
++    if (summary.errors.length > 0) {
++      logger.warn("system", `Shutdown finished with ${summary.errors.length} error(s)`);
++    } else {
++      logger.info("system", "Engine stopped safely");
+     }
+-    logger.info("system", "Engine stopped safely");
+-    process.exit(0);
+-  });
++    process.exit(summary.errors.length > 0 ? 1 : 0);
++  };
+ 
+-  process.on("SIGTERM", () => {
+-    console.log("");
+-    logger.system("system", "Received TERMINATE signal (SIGTERM)");
+-    process.exit(0);
+-  });
++  process.on("SIGINT", () => { void handleShutdownSignal("SIGINT"); });
++  process.on("SIGTERM", () => { void handleShutdownSignal("SIGTERM"); });
+ 
+   logger.success("system", "Anti-Crash Protection is Active");
+ }
+@@ -355,17 +402,27 @@ async function main() {
+       } catch (error) { }
+     },
+ 
+-    onMessage: async (msg, sock) => {
+-      try {
+-        const handlerPromise = messageHandler(msg, sock);
+-        const timeoutPromise = new Promise((_, reject) =>
+-          setTimeout(() => reject(new Error("Handler timeout")), 60000),
+-        );
+-        await Promise.race([handlerPromise, timeoutPromise]);
+-      } catch (error) {
+-        if (error.message !== "Handler timeout") {
+-          logger.error("HANDLER", error.message);
+-          if (config.dev?.debugLog) console.error(c.gray(error.stack));
++    onMessage: async (msg, sock, handlerOptions = {}) => {
++      if (!global.__cuyaraHandlerRunner) {
++        global.__cuyaraHandlerRunner = new BoundedHandlerRunner({
++          maxConcurrency: 8,
++          maxQueueSize: 64,
++          timeoutMs: 60000,
++        });
++      }
++      const outcome = await global.__cuyaraHandlerRunner.submit((signal) =>
++        messageHandler(msg, sock, { ...handlerOptions, signal }),
++      );
++      if (!outcome.ok) {
++        if (outcome.reason === "shutting_down") {
++          return;
++        } else if (outcome.reason === "queue_full") {
++          logger.warn("HANDLER", "Message dropped: bounded handler queue is full");
++        } else if (outcome.reason === "timeout") {
++          logger.warn("HANDLER", "Handler exceeded 60s timeout (AbortSignal sent; non-cooperative plugin work may still finish)");
++        } else if (outcome.reason === "error") {
++          logger.error("HANDLER", outcome.error?.message || "Unknown handler error");
++          if (config.dev?.debugLog && outcome.error?.stack) console.error(c.gray(outcome.error.stack));
+         }
+       }
+     },
+diff --git a/src/connection.js b/src/connection.js
+index 27c2a2f..951e203 100644
+--- a/src/connection.js
++++ b/src/connection.js
+@@ -34,9 +34,11 @@ import {
+ } from "./lib/core/lid.js";
+ import { initAutoBackup } from "./lib/system/auto-backup.js";
+ import { captureViewOnceMessage } from "./lib/features/viewonce-cache.js";
+-import { useCompactAuthState, closeAuthStore } from "./lib/system/auth-store.js";
++import { useCompactAuthState, closeAuthStore, getActiveAuthStore } from "./lib/system/auth-store.js";
++import { MessageIdempotencyCache } from "./lib/security/runtime-guards.js";
+ const groupCache = new NodeCache({ stdTTL: 5 * 60, checkperiod: 60, useClones: false });
+-const processedMessages = new NodeCache({ stdTTL: 30, useClones: false });
++// Consolidated single-source deduplication cache (bounded 5,000 entries, 5-min TTL, scoped key).
++const connectionMessageIdempotency = new MessageIdempotencyCache();
+ const msgRetryCounterCache = new NodeCache({ stdTTL: 600, checkperiod: 120, useClones: false });
+ const userDevicesCache = new NodeCache({ stdTTL: 600, checkperiod: 120, useClones: false });
+ const sentMessageCache = new NodeCache({ stdTTL: 1800, checkperiod: 300, maxKeys: 2500, useClones: false });
+@@ -148,6 +150,7 @@ function logIncomingMessages(messages, type) {
+ let lastMessageReceived = Date.now();
+ let watchdogTimer = null;
+ let hasConnectedOnce = false;
++let isShuttingDown = false;
+ const WATCHDOG_TIMEOUT = 30 * 60 * 1000;
+ const WATCHDOG_CHECK_INTERVAL = 60 * 1000;
+ 
+@@ -367,6 +370,7 @@ function askQuestion(question) {
+  * });
+  */
+ async function startConnection(options = {}) {
++  if (isShuttingDown) return null;
+   let activationNotified = false;
+   let contactsSyncNotified = false;
+   if (connectionState.sock) {
+@@ -578,6 +582,7 @@ async function startConnection(options = {}) {
+       connectionState.isConnected = false;
+       connectionState.isReady = false;
+       stopWatchdog();
++      if (isShuttingDown) return;
+ 
+       const r =
+         d?.error instanceof Boom
+@@ -1093,8 +1098,12 @@ Seluruh sistem utama siap beroperasi.
+       if (!msg.message) continue;
+ 
+       const msgId = msg.key?.id;
+-      if (msgId && processedMessages.has(msgId)) continue;
+-      if (msgId) processedMessages.set(msgId, true);
++      const dedupBotId = currentSock.user?.id?.split(":")[0] || "unknown";
++      const dedupChatId = msg.key?.remoteJid || "unknown";
++      const dedupSenderId = msg.key?.participant || msg.key?.remoteJid || "unknown";
++      if (connectionMessageIdempotency.isDuplicateAndMark(dedupBotId, dedupChatId, dedupSenderId, msgId)) {
++        continue;
++      }
+ 
+       if (msg.key?.remoteJid === "status@broadcast") {
+         try {
+@@ -1163,7 +1172,7 @@ Seluruh sistem utama siap beroperasi.
+             };
+ 
+             if (options.onMessage) {
+-              await options.onMessage(syntheticMsg, currentSock);
++              await options.onMessage(syntheticMsg, currentSock, { deduplicated: true });
+             }
+           }
+         }
+@@ -1336,7 +1345,7 @@ Seluruh sistem utama siap beroperasi.
+       // Owner-only functionality should use audited plugins instead.
+ 
+       if (options.onMessage) {
+-        options.onMessage(msg, currentSock).catch((error) => {
++        options.onMessage(msg, currentSock, { deduplicated: true }).catch((error) => {
+           colors.logger.error("Message", error.message);
+         });
+       }
+@@ -1540,8 +1549,41 @@ async function logout() {
+   }
+ }
+ 
++/**
++ * Clear connection-scoped deduplication timers and entries during shutdown.
++ */
++function disposeConnectionCaches() {
++  connectionMessageIdempotency.dispose();
++}
++
++/**
++ * Stop watchdog, suppress reconnects, optionally flush auth-store (for standalone callers),
++ * and close the WhatsApp socket cleanly.
++ */
++async function shutdownConnection({ flushAuth = true } = {}) {
++  isShuttingDown = true;
++  stopWatchdog();
++  if (connectionState.sock) {
++    try {
++      connectionState.sock.end(new Error("Graceful shutdown"));
++    } catch { }
++    connectionState.sock = null;
++  }
++  connectionState.isConnected = false;
++  connectionState.isReady = false;
++  if (flushAuth) {
++    try {
++      const store = getActiveAuthStore();
++      if (store?.flush) await store.flush();
++    } catch { }
++  }
++}
++
+ export {
+   startConnection,
++  stopWatchdog,
++  shutdownConnection,
++  disposeConnectionCaches,
+   getConnectionState,
+   getSocket,
+   isConnected,
+diff --git a/src/handler.js b/src/handler.js
+index 3233ada..00d81fc 100644
+--- a/src/handler.js
++++ b/src/handler.js
+@@ -59,7 +59,6 @@ import {
+   handleAntiSwGc,
+ } from "./lib/features/group-protection.js";
+ import {
+-  debounceMessage,
+   getCachedUser,
+   getCachedGroup,
+   getCachedSetting,
+@@ -82,7 +81,11 @@ import {
+ import { games as elysiaGames } from "./lib/features/games.js";
+ import fs from "fs";
+ import path from "path";
+-import { exec } from "child_process";
++import {
++  convertOggToWavSafe,
++  detectDangerousShortcut,
++  MessageIdempotencyCache,
++} from "./lib/security/runtime-guards.js";
+ import axios from "axios";
+ import * as timeHelper from "./lib/core/time.js";
+ const safe = (fn) => {
+@@ -95,6 +98,8 @@ const safe = (fn) => {
+ 
+ // Runtime tracker untuk fitur antispam-close.
+ // Format: groupJid -> { sender, messages: [{ key, at }] }
++// Fallback idempotency cache ONLY for direct messageHandler() calls that bypass connection.js.
++const messageIdempotency = new MessageIdempotencyCache();
+ const spamCloseTrackers = new Map();
+ const SPAM_CLOSE_THRESHOLD = 5;
+ 
+@@ -689,6 +694,8 @@ async function isSpamming(jid) {
+  */
+ async function messageHandler(msg, sock, options = {}) {
+   const isJadibot = options.isJadibot || false;
++  const signal = options.signal;
++  if (signal?.aborted) return;
+   try {
+     let m;
+     try {
+@@ -697,6 +704,7 @@ async function messageHandler(msg, sock, options = {}) {
+       return;
+     }
+ 
++    if (signal?.aborted) return;
+     if (!m) return;
+     if (!m.message) return;
+     if (!m.sender) m.sender = m.chat || "";
+@@ -958,9 +966,10 @@ async function messageHandler(msg, sock, options = {}) {
+       }
+     }
+ 
++    if (signal?.aborted) return;
+     const botId = sock.user?.id?.split(":")[0] || "unknown";
+-    const msgKey = `${botId}_${m.chat}_${m.sender}_${m.id}`;
+-    if (debounceMessage(msgKey)) {
++    // When routed via connection.js, deduplication already happened with the same policy.
++    if (!options.deduplicated && messageIdempotency.isDuplicateAndMark(botId, m.chat, m.sender, m.id)) {
+       return;
+     }
+ 
+@@ -990,17 +999,8 @@ async function messageHandler(msg, sock, options = {}) {
+       !m.isCommand &&
+       config.APIkey?.groq
+     ) {
+-      let inputFile = null;
+-      let wavFile = null;
+-      const cleanupCmdVnFiles = () => {
+-        [inputFile, wavFile].forEach((filePath) => {
+-          if (!filePath) return;
+-          try {
+-            if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
+-          } catch { }
+-        });
+-      };
+       try {
++        if (signal?.aborted) return;
+         const audioMsg = m.message?.audioMessage;
+         const maxSize = 500 * 1024;
+         if (
+@@ -1008,25 +1008,21 @@ async function messageHandler(msg, sock, options = {}) {
+           (!audioMsg.fileLength || audioMsg.fileLength <= maxSize)
+         ) {
+           const buffer = await m.download();
++          if (signal?.aborted) return;
+           if (buffer && buffer.length > 1000) {
+             const tmpDir = path.join(process.cwd(), "tmp");
+             if (!fs.existsSync(tmpDir))
+               fs.mkdirSync(tmpDir, { recursive: true });
+ 
+-            inputFile = path.join(tmpDir, `vncmd_${Date.now()}.ogg`);
+-            wavFile = path.join(tmpDir, `vncmd_${Date.now()}.wav`);
+-
+-            fs.writeFileSync(inputFile, buffer);
+-
+-            await new Promise((resolve, reject) => {
+-              exec(
+-                `ffmpeg -y -i "${inputFile}" -ar 16000 -ac 1 -f wav "${wavFile}"`,
+-                { timeout: 15000 },
+-                (err) => (err ? reject(err) : resolve()),
+-              );
++            const wavBuffer = await convertOggToWavSafe({
++              tmpDir,
++              buffer,
++              maxBytes: maxSize,
++              timeoutMs: 15000,
++              signal,
+             });
++            if (signal?.aborted) return;
+ 
+-            const wavBuffer = fs.readFileSync(wavFile);
+             const form = new FormData();
+             form.append("file", wavBuffer, {
+               filename: "audio.wav",
+@@ -1046,13 +1042,10 @@ async function messageHandler(msg, sock, options = {}) {
+                 },
+                 timeout: 30000,
+                 maxContentLength: Infinity,
++                signal,
+               },
+             );
+ 
+-            cleanupCmdVnFiles();
+-            inputFile = null;
+-            wavFile = null;
+-
+             const transcript = (data.text || "")
+               .trim()
+               .toLowerCase()
+@@ -1116,7 +1109,9 @@ async function messageHandler(msg, sock, options = {}) {
+           }
+         }
+       } catch (e) {
+-        cleanupCmdVnFiles();
++        if (e?.name === "AbortError" || e?.code === "ERR_CANCELED" || signal?.aborted) {
++          return;
++        }
+         console.error("[CMD VN] Error:", e.message);
+       }
+     }
+@@ -1140,246 +1135,19 @@ async function messageHandler(msg, sock, options = {}) {
+       } catch (e) { }
+     }
+ 
+-    if (m.body?.startsWith(">>") && m.isOwner) {
+-      const code = m.body.slice(2).trim();
+-      if (!code) return;
+-
+-      try {
+-        const AsyncFunction = Object.getPrototypeOf(
+-          async function () { },
+-        ).constructor;
+-
+-        const execCode = new AsyncFunction(
+-          "m",
+-          "sock",
+-          "db",
+-          "config",
+-          "getDatabase",
+-          "console",
+-          `
+-          const { default: axios } = await import('axios')
+-          const { default: fs } = await import('fs')
+-          const { default: path } = await import('path')
+-          const { default: os } = await import('os')
+-          const { promisify } = await import('util')
+-          const { generateWAMessage, getBuffer, generateWAMessageFromContent, proto, generateMessageID } = await import('@rexxhayanasi/elaina-baileys')
+-          const { exec: childExec } = await import('child_process')
+-          const { VERSION, Button, ButtonV2, Carousel, AIRich, } = await import('./lib/core/builder.js')
+-          const exec = promisify(childExec)
+-
+-          ${code}
+-          `,
+-        );
+-
+-        const result = await execCode(
+-          m,
+-          sock,
+-          db,
+-          config,
+-          getDatabase,
+-          console,
+-        );
+-
+-        if (result !== undefined && result !== null) {
+-          const output =
+-            typeof result === "object"
+-              ? JSON.stringify(result, null, 2)
+-              : String(result);
+-
+-          if (output.length > 0) {
+-            await m.reply(
+-              `✅ *ᴇxᴇᴄ ʀᴇsᴜʟᴛ*\n\n\`\`\`\n${output.substring(0, 4000)}\n\`\`\``,
+-            );
+-          }
+-        }
+-      } catch (execError) {
+-        await m.reply(
+-          `❌ *ᴇxᴇᴄ ᴇʀʀᴏʀ*\n\n\`\`\`\n${execError.message}\n\nStack:\n${execError.stack?.substring(0, 1000) || "N/A"}\n\`\`\``,
+-        );
+-      }
+-      return;
+-    }
+-
+-    if (m.body?.startsWith("!!") && m.isOwner) {
+-      const expr = m.body.slice(2).trim();
+-      if (!expr) return;
+-
+-      try {
+-        const AsyncFunction = Object.getPrototypeOf(
+-          async function () { },
+-        ).constructor;
+-
+-        const inspectCode = new AsyncFunction(
+-          "m",
+-          "sock",
+-          "db",
+-          "config",
+-          "getDatabase",
+-          "console",
+-          `
+-          const util = await import('util')
+-          const { default: axios } = await import('axios')
+-          const { default: fs } = await import('fs')
+-          const { default: path } = await import('path')
+-          const { default: os } = await import('os')
+-          const { generateWAMessage, getBuffer, generateWAMessageFromContent, proto, generateMessageID } = await import('@rexxhayanasi/elaina-baileys')
+-
+-          const result = await ${expr}
+-          if (result === undefined) return 'undefined'
+-          if (result === null) return 'null'
+-          if (typeof result === 'string') return result
+-          try {
+-            return util.inspect.default(result, { depth: 4, maxArrayLength: 30, maxStringLength: 300, breakLength: 60, compact: false })
+-          } catch {
+-            try { return JSON.stringify(result, null, 2) } catch { return String(result) }
+-          }
+-          `,
+-        );
+-
+-        const output = await inspectCode(
+-          m,
+-          sock,
+-          db,
+-          config,
+-          getDatabase,
+-          console,
+-        );
+-
+-        if (output && String(output).length > 0) {
+-          const str = String(output);
+-          await m.reply(
+-            `${str}`,
+-          );
+-        }
+-      } catch (inspectError) {
+-        await m.reply(
+-          `${inspectError.message}\n\`\`\``,
+-        );
++    // Security hardening (Phase 0.1): all prefix-less eval, shell, and shell-flag ls shortcuts
++    // are permanently removed regardless of owner/admin/user role.
++    // False-positive-safe detection avoids blocking plain quotes ("> halo") or casual "ls",
++    // and never auto-replies spam to chat.
++    const dangerousShortcut = detectDangerousShortcut(m.body);
++    if (dangerousShortcut.blocked) {
++      logger.warn("SECURITY", `Blocked dangerous shortcut: ${dangerousShortcut.shortcut}`);
++      if (dangerousShortcut.shouldNotify) {
++        await m.reply(`🚫 ${dangerousShortcut.reason}`).catch(() => {});
+       }
+       return;
+     }
+ 
+-    // Owner Dev Shortcuts (Kaguya-style: $, =>, >, ls tanpa prefix)
+-    if (m.isOwner && m.body) {
+-      const rawBody = m.body;
+-
+-      // 1. $ <command> : Jalankan perintah terminal/shell
+-      if (rawBody.startsWith("$")) {
+-        const shellCmd = rawBody.slice(1).trim();
+-        if (!shellCmd) return;
+-        try {
+-          const { exec: childExec } = await import("child_process");
+-          childExec(
+-            shellCmd,
+-            { cwd: process.cwd(), timeout: 60000, maxBuffer: 10 * 1024 * 1024 },
+-            async (err, stdout, stderr) => {
+-              let out = "";
+-              if (stdout) out += stdout;
+-              if (stderr) out += (out ? "\n" : "") + stderr;
+-              if (err && !stderr) out += (out ? "\n" : "") + err.message;
+-              out = String(out || "").trim();
+-              if (!out) out = "✅ Selesai tanpa output.";
+-              if (out.length > 4000) out = out.slice(0, 4000) + "\n... (truncated)";
+-              await m.reply(out).catch(() => {});
+-            },
+-          );
+-        } catch (e) {
+-          await m.reply(String(e?.message || e)).catch(() => {});
+-        }
+-        return;
+-      }
+-
+-      // 2. => <code> : Async JS eval dengan auto-return
+-      if (rawBody.startsWith("=>")) {
+-        let code = rawBody.slice(2).trim();
+-        if (!code && m.quoted) code = (m.quoted.text || m.quoted.body || "").trim();
+-        if (!code) return;
+-        try {
+-          const util = await import("util");
+-          const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+-          const fn = new AsyncFunction(
+-            "m",
+-            "sock",
+-            "db",
+-            "config",
+-            "getDatabase",
+-            "console",
+-            `
+-            const { default: axios } = await import('axios')
+-            const { default: fs } = await import('fs')
+-            const { default: path } = await import('path')
+-            const { default: os } = await import('os')
+-            const { promisify } = await import('util')
+-            const { exec: childExec } = await import('child_process')
+-            const exec = promisify(childExec)
+-            return (
+-              ${code}
+-            )
+-            `,
+-          );
+-          const result = await fn(m, sock, db, config, getDatabase, console);
+-          let out = util.format(result);
+-          if (out.length > 4000) out = out.slice(0, 4000) + "\n... (truncated)";
+-          await m.reply(out);
+-        } catch (e) {
+-          const util = await import("util");
+-          await m.reply(util.format(e).slice(0, 4000));
+-        }
+-        return;
+-      }
+-
+-      // 3. > <code> : Async JS eval (statement / multi-line, tanpa auto-return)
+-      if (rawBody.startsWith(">") && !rawBody.startsWith(">>")) {
+-        let code = rawBody.slice(1).trim();
+-        if (!code && m.quoted) code = (m.quoted.text || m.quoted.body || "").trim();
+-        if (!code) return;
+-        try {
+-          const util = await import("util");
+-          const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+-          const fn = new AsyncFunction(
+-            "m",
+-            "sock",
+-            "db",
+-            "config",
+-            "getDatabase",
+-            "console",
+-            `
+-            const { default: axios } = await import('axios')
+-            const { default: fs } = await import('fs')
+-            const { default: path } = await import('path')
+-            const { default: os } = await import('os')
+-            const { promisify } = await import('util')
+-            const { exec: childExec } = await import('child_process')
+-            const exec = promisify(childExec)
+-            ${code}
+-            `,
+-          );
+-          const result = await fn(m, sock, db, config, getDatabase, console);
+-          if (result !== undefined) {
+-            let out = util.format(result);
+-            if (out.length > 4000) out = out.slice(0, 4000) + "\n... (truncated)";
+-            await m.reply(out);
+-          }
+-        } catch (e) {
+-          const util = await import("util");
+-          await m.reply(util.format(e).slice(0, 4000));
+-        }
+-        return;
+-      }
+-
+-      // 4. ls [path] : List isi folder/file direktori bot tanpa prefix
+-      if (/^ls(?:\s+.*)?$/i.test(rawBody.trim())) {
+-        const target = rawBody.trim().slice(2).trim();
+-        try {
+-          const { buildLsOutput } = await import("../plugins/owner/ls.js");
+-          await m.reply(buildLsOutput(target));
+-        } catch (e) {
+-          await m.reply(`❌ Gagal membaca direktori: ${e.message}`);
+-        }
+-        return;
+-      }
+-    }
+-
+     const hasSuitGame =
+       global.suitGames &&
+       Object.values(global.suitGames).some(
+@@ -2050,6 +1818,7 @@ async function messageHandler(msg, sock, options = {}) {
+       isJadibot: isJadibot,
+     };
+ 
++    if (signal?.aborted) return;
+     await plugin.handler(m, context);
+     consumeDailyFeatureIfNeeded(m, db);
+ 
+@@ -2441,6 +2210,13 @@ async function groupSettingsHandler(update, sock) {
+   }
+ }
+ 
++/**
++ * Clear handler-level fallback idempotency cache timers during shutdown.
++ */
++function disposeMessageIdempotency() {
++  messageIdempotency.dispose();
++}
++
+ export {
+   messageHandler,
+   groupHandler,
+@@ -2450,4 +2226,5 @@ export {
+   checkMode,
+   isSpamming,
+   handleAntiRemoveFromUpsert,
++  disposeMessageIdempotency,
+ };
+diff --git a/src/lib/data/database.js b/src/lib/data/database.js
+index b7a84b2..a660b9c 100644
+--- a/src/lib/data/database.js
++++ b/src/lib/data/database.js
+@@ -51,6 +51,12 @@ class Database {
+     };
+     this.ready = false;
+     this.flushTimer = null;
++    this.closed = false;
++    this._finalFlushed = false;
++    this._closePromise = null;
++    this._writePromises = new Map();
++    this._exitHook = null;
++    this._beforeExitHook = null;
+     this.ensureDir();
+   }
+ 
+@@ -202,26 +208,52 @@ class Database {
+   }
+ 
+   startFlushTimer() {
++    if (this.closed) return;
+     if (this.flushTimer) clearInterval(this.flushTimer);
+     this.flushTimer = setInterval(() => this.flushDirty(), FLUSH_INTERVAL_MS);
+     if (this.flushTimer.unref) this.flushTimer.unref();
+   }
+ 
++  stopFlushTimer() {
++    if (this.flushTimer) {
++      clearInterval(this.flushTimer);
++      this.flushTimer = null;
++    }
++  }
++
+   registerShutdownHooks() {
++    if (this._exitHook || this._beforeExitHook) return;
+     const flush = () => {
++      if (this._finalFlushed) return;
+       try {
+         this.flushAll();
++        this._finalFlushed = true;
+       } catch {}
+     };
+-    process.on("exit", flush);
+-    process.on("beforeExit", flush);
++    this._exitHook = flush;
++    this._beforeExitHook = flush;
++    process.on("exit", this._exitHook);
++    process.on("beforeExit", this._beforeExitHook);
++  }
++
++  _unregisterShutdownHooks() {
++    if (this._exitHook) {
++      process.off("exit", this._exitHook);
++      this._exitHook = null;
++    }
++    if (this._beforeExitHook) {
++      process.off("beforeExit", this._beforeExitHook);
++      this._beforeExitHook = null;
++    }
+   }
+ 
+   markDirty(key) {
+     this.dirty[key] = true;
++    if (!this.closed) this._finalFlushed = false;
+   }
+ 
+   flushDirty() {
++    if (this.closed) return;
+     for (const key of Object.keys(this.dirty)) {
+       if (this.dirty[key] && this.stores[key]) {
+         this._asyncWrite(key).catch(() => {});
+@@ -230,30 +262,40 @@ class Database {
+   }
+ 
+   async _asyncWrite(key) {
+-    if (!this.stores[key]) return;
+-    if (this._writing?.has(key)) {
+-      this._pendingWrite?.add(key);
+-      return;
+-    }
++    if (!this.stores[key] || this.closed) return;
+     if (!this._writing) this._writing = new Set();
+     if (!this._pendingWrite) this._pendingWrite = new Set();
+-    this._writing.add(key);
+-    try {
+-      const filePath =
+-        this.stores[key].adapter?.filename ||
+-        path.join(this.dbPath, `${key}.json`);
+-      const data = this.stores[key].data;
+-      const json = JSON.stringify(data, null, 2);
+-      const temp = filePath + ".tmp";
+-      await fs.promises.writeFile(temp, json, "utf-8");
+-      await fs.promises.rename(temp, filePath);
+-      this.dirty[key] = false;
+-    } catch {}
+-    this._writing.delete(key);
+-    if (this._pendingWrite.has(key)) {
+-      this._pendingWrite.delete(key);
+-      this._asyncWrite(key).catch(() => {});
++    if (!this._writePromises) this._writePromises = new Map();
++
++    if (this._writing.has(key)) {
++      this._pendingWrite.add(key);
++      return this._writePromises.get(key);
+     }
++
++    this._writing.add(key);
++    const writePromise = (async () => {
++      try {
++        const filePath =
++          this.stores[key].adapter?.filename ||
++          path.join(this.dbPath, `${key}.json`);
++        const data = this.stores[key].data;
++        const json = JSON.stringify(data, null, 2);
++        const temp = filePath + ".tmp";
++        await fs.promises.writeFile(temp, json, "utf-8");
++        await fs.promises.rename(temp, filePath);
++        this.dirty[key] = false;
++      } catch {}
++    })().finally(() => {
++      this._writing.delete(key);
++      this._writePromises.delete(key);
++      if (!this.closed && this._pendingWrite.has(key)) {
++        this._pendingWrite.delete(key);
++        this._asyncWrite(key).catch(() => {});
++      }
++    });
++
++    this._writePromises.set(key, writePromise);
++    return writePromise;
+   }
+ 
+   flushAll() {
+@@ -265,6 +307,35 @@ class Database {
+     }
+   }
+ 
++  /**
++   * Gracefully stop periodic flush timer, block new async flushes, wait for active
++   * in-flight writes, unregister duplicate exit hooks, and execute one final flushAll().
++   */
++  async stop() {
++    if (this._closePromise) return this._closePromise;
++    this.closed = true;
++    this.stopFlushTimer();
++    this._unregisterShutdownHooks();
++
++    this._closePromise = (async () => {
++      const pending = this._writePromises ? Array.from(this._writePromises.values()) : [];
++      if (pending.length > 0) {
++        await Promise.allSettled(pending);
++      }
++      if (!this._finalFlushed) {
++        this.flushAll();
++        this._finalFlushed = true;
++      }
++      return true;
++    })();
++
++    return this._closePromise;
++  }
++
++  async close() {
++    return this.stop();
++  }
++
+   readAll() {
+     for (const store of Object.values(this.stores)) {
+       try {
+@@ -343,7 +414,12 @@ class Database {
+ 
+   async save() {
+     try {
++      if (this.closed && this._closePromise) {
++        await this._closePromise;
++        return true;
++      }
+       this.flushAll();
++      this._finalFlushed = true;
+       return true;
+     } catch (error) {
+       logger.error("database", `gagal menyimpan: ${error.message}`);
+diff --git a/plugins/owner/ls.js b/plugins/owner/ls.js
+index 69c85b0..d6ebbba 100644
+--- a/plugins/owner/ls.js
++++ b/plugins/owner/ls.js
+@@ -8,6 +8,10 @@
+  */
+ import fs from "fs";
+ import path from "path";
++import {
++  resolveSafeLsTarget,
++  isSafeLsEntry,
++} from "../../src/lib/security/runtime-guards.js";
+ 
+ const pluginConfig = {
+   name: "ls",
+@@ -31,21 +35,19 @@ function formatBytes(bytes) {
+   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+ }
+ 
+-function buildLsOutput(rawTarget = "") {
+-  const relInput = String(rawTarget || "").trim() || ".";
+-  const baseDir = process.cwd();
+-  const targetPath = path.resolve(baseDir, relInput);
+-
+-  if (!fs.existsSync(targetPath)) {
+-    return `❌ Path tidak ditemukan: \`${relInput}\``;
++function buildLsOutput(rawTarget = "", baseDir = process.cwd()) {
++  const resolved = resolveSafeLsTarget(baseDir, rawTarget);
++  if (!resolved.ok) {
++    return `❌ ${resolved.message}`;
+   }
+ 
++  const { baseDir: realBase, targetPath, relativePath: displayRel } = resolved;
+   const stat = fs.statSync(targetPath);
+   if (!stat.isDirectory()) {
+     return (
+       `📄 *FILE INFO*\n\n` +
+       `• Nama: \`${path.basename(targetPath)}\`\n` +
+-      `• Path: \`${path.relative(baseDir, targetPath) || "."}\`\n` +
++      `• Path: \`${displayRel}\`\n` +
+       `• Ukuran: *${formatBytes(stat.size)}*`
+     );
+   }
+@@ -55,21 +57,23 @@ function buildLsOutput(rawTarget = "") {
+   const files = [];
+ 
+   for (const entry of entries) {
+-    if (entry.isDirectory()) {
++    if (!isSafeLsEntry(realBase, targetPath, entry.name)) continue;
++    const entryPath = path.join(targetPath, entry.name);
++    let entryStat;
++    try {
++      entryStat = fs.statSync(entryPath);
++    } catch {
++      continue;
++    }
++    if (entryStat.isDirectory()) {
+       folders.push(entry.name);
+     } else {
+-      let size = 0;
+-      try {
+-        size = fs.statSync(path.join(targetPath, entry.name)).size;
+-      } catch {}
+-      files.push({ name: entry.name, size });
++      files.push({ name: entry.name, size: entryStat.size });
+     }
+   }
+ 
+   folders.sort((a, b) => a.localeCompare(b));
+   files.sort((a, b) => a.name.localeCompare(b.name));
+-
+-  const displayRel = path.relative(baseDir, targetPath) || ".";
+   const lines = [
+     `📂 *LIST DIRECTORY:* \`${displayRel}\``,
+     `📁 Folder: *${folders.length}* | 📄 File: *${files.length}*`,
+@@ -88,6 +92,9 @@ function buildLsOutput(rawTarget = "") {
+ }
+ 
+ async function handler(m) {
++  if (m?.isOwner !== true) {
++    return m?.reply?.("❌ Perintah ini khusus Owner.");
++  }
+   const target = (m.text || m.args?.join(" ") || "").trim();
+   return m.reply(buildLsOutput(target));
+ }
